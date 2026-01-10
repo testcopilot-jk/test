@@ -2819,8 +2819,19 @@ int main(int argc, char **argv) {
     int listen_fd = socket(AF_UNIX, SOCK_STREAM, 0);
     struct sockaddr_un addr = {0};
     addr.sun_family = AF_UNIX;
-    strncpy(addr.sun_path, GVM_USER_SOCK_PATH, sizeof(addr.sun_path) - 1);
-    unlink(GVM_USER_SOCK_PATH); 
+    
+    char *inst_id = getenv("GVM_INSTANCE_ID");
+    char sock_path[128];
+    snprintf(sock_path, sizeof(sock_path), "/tmp/gvm_user_%s.sock", inst_id ? inst_id : "0");
+
+    strncpy(addr.sun_path, sock_path, sizeof(addr.sun_path) - 1);
+    unlink(sock_path); // 启动前清理旧文件
+
+    printf("[System] Instance ID: %s, Socket: %s\n", inst_id ? inst_id : "0 (Default)", sock_path);
+
+    // 关键：将生成的 Socket 路径写入环境变量，传递给子进程 (QEMU/Slave)
+    // 这样 QEMU 启动时不需要传参数，直接读环境变量就能连上对应的 Daemon
+    setenv("GVM_ENV_SOCK_PATH", sock_path, 1);
     if (bind(listen_fd, (struct sockaddr*)&addr, sizeof(addr)) < 0) { perror("bind unix"); return 1; }
     listen(listen_fd, 100);
     printf("[+] Node Daemon Ready. Listening on %s\n", GVM_USER_SOCK_PATH);
@@ -4321,7 +4332,18 @@ int connect_to_master_helper(void) {
     int sock = socket(AF_UNIX, SOCK_STREAM, 0);
     if (sock < 0) return -1;
     struct sockaddr_un addr = { .sun_family = AF_UNIX };
-    strncpy(addr.sun_path, GVM_USER_SOCK_PATH, sizeof(addr.sun_path) - 1);
+    
+    // [V28.1 Fix] Dynamic Path
+    const char *env_path = getenv("GVM_ENV_SOCK_PATH");
+    if (!env_path) {
+        char *inst_id = getenv("GVM_INSTANCE_ID");
+        static char fallback[128]; // static to be safe scope-wise though redundant here
+        snprintf(fallback, sizeof(fallback), "/tmp/gvm_user_%s.sock", inst_id ? inst_id : "0");
+        env_path = fallback;
+    }
+
+    strncpy(addr.sun_path, env_path, sizeof(addr.sun_path) - 1);
+    
     if (connect(sock, (struct sockaddr*)&addr, sizeof(addr)) < 0) {
         close(sock);
         return -1;
@@ -5279,8 +5301,22 @@ static int internal_connect_master(void) {
     int sock = socket(AF_UNIX, SOCK_STREAM, 0);
     if (sock < 0) return -1;
     struct sockaddr_un addr = { .sun_family = AF_UNIX };
-    strncpy(addr.sun_path, GVM_USER_SOCK_PATH, sizeof(addr.sun_path) - 1);
+    
+    // 1. 尝试读取 main_wrapper 传递的具体路径
+    const char *env_path = getenv("GVM_ENV_SOCK_PATH");
+    
+    // 2. 如果没有，尝试根据 Instance ID 猜测
+    char fallback_path[128];
+    if (!env_path) {
+        char *inst_id = getenv("GVM_INSTANCE_ID");
+        snprintf(fallback_path, sizeof(fallback_path), "/tmp/gvm_user_%s.sock", inst_id ? inst_id : "0");
+        env_path = fallback_path;
+    }
+
+    strncpy(addr.sun_path, env_path, sizeof(addr.sun_path) - 1);
+    
     if (connect(sock, (struct sockaddr*)&addr, sizeof(addr)) < 0) {
+        // fprintf(stderr, "[GVM] Failed to connect to %s\n", env_path);
         close(sock); return -1;
     }
     return sock;
